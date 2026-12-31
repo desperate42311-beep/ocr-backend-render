@@ -1,137 +1,174 @@
 import os
-import time
-import shutil
-import base64
-import cv2
-import fitz
-import mammoth
-import requests
-from fastapi import FastAPI, UploadFile, File, HTTPException
+import json
+import uuid
+import tempfile
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from google import genai
+from google.genai import types
 from docx import Document
+from docx.shared import Pt, RGBColor
 from premailer import transform
-from paddleocr import PPStructure
-from paddleocr.ppstructure.recovery.recovery_to_doc import sorted_layout_boxes, convert_info_docx
+import cloudinary
+import cloudinary.uploader
+from deep_translator import GoogleTranslator
 
-app = FastAPI(title="API OCR Email & Word")
+app = FastAPI(title="OCR Hybrid Cloud API - Gemini Flash")
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
+    allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-CLOUDINARY_CLOUD_NAME = os.getenv("CLOUDINARY_CLOUD_NAME", "")
-CLOUDINARY_UPLOAD_PRESET = os.getenv("CLOUDINARY_UPLOAD_PRESET", "")
+cloudinary.config(
+    cloud_name=os.getenv("CLOUDINARY_CLOUD_NAME"),
+    api_key=os.getenv("CLOUDINARY_API_KEY"),
+    api_secret=os.getenv("CLOUDINARY_API_SECRET"),
+    secure=True,
+)
 
-moteur_ocr = PPStructure(recovery=True, lang='fr', use_gpu=False)
+client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
 
-def uploader_cloudinary(contenu_bytes, nom_fichier, mime_type):
-    resource_type = "raw" if mime_type == "application/pdf" else "image"
-    endpoint = f"https://api.cloudinary.com/v1_1/{CLOUDINARY_CLOUD_NAME}/{resource_type}/upload"
-    files = {"file": (nom_fichier, contenu_bytes, mime_type)}
-    data = {"upload_preset": CLOUDINARY_UPLOAD_PRESET}
-    res = requests.post(endpoint, files=files, data=data)
-    res.raise_for_status()
-    return res.json()["secure_url"]
+SYSTEM_PROMPT = """
+Tu es un moteur OCR et d'extraction documentaire de haute precision.
+Analyse l'integralite du document (toutes les pages du PDF ou l'image).
+Extrais fidelement le titre principal, les sous-titres, les paragraphes et les tableaux.
+Renvoie STRICTEMENT un objet JSON valide avec cette structure :
+{
+  "titre": "Titre du document",
+  "blocs": [
+    {"type": "heading", "contenu": "Titre de section"},
+    {"type": "paragraph", "contenu": "Texte du paragraphe..."},
+    {"type": "table", "lignes": [["Col 1", "Col 2"], ["Val 1", "Val 2"]]}
+  ]
+}
+"""
+
+def traduire_texte(texte: str, cible: str) -> str:
+    if not cible or cible == "none" or not texte.strip():
+        return texte
+    try:
+        return GoogleTranslator(source="auto", target=cible).translate(texte)
+    except Exception:
+        return texte
+
+def generer_docx(data: dict, chemin_sortie: str, langue: str):
+    doc = Document()
+    titre = traduire_texte(data.get("titre", "Document Converti"), langue)
+    h0 = doc.add_heading(titre, level=0)
+    h0.runs[0].font.color.rgb = RGBColor(26, 54, 93)
+
+    for bloc in data.get("blocs", []):
+        b_type = bloc.get("type")
+        if b_type == "heading":
+            doc.add_heading(traduire_texte(bloc.get("contenu", ""), langue), level=2)
+        elif b_type == "paragraph":
+            p = doc.add_paragraph(traduire_texte(bloc.get("contenu", ""), langue))
+            p.paragraph_format.space_after = Pt(8)
+        elif b_type == "table":
+            lignes = bloc.get("lignes", [])
+            if lignes:
+                nb_cols = max(len(r) for r in lignes)
+                table = doc.add_table(rows=len(lignes), cols=nb_cols)
+                table.style = "Table Grid"
+                for i, row in enumerate(lignes):
+                    for j in range(nb_cols):
+                        val = row[j] if j < len(row) else ""
+                        table.cell(i, j).text = traduire_texte(str(val), langue)
+                doc.add_paragraph("")
+    doc.save(chemin_sortie)
+
+def generer_html_email(data: dict, pdf_url: str, docx_url: str, langue: str) -> str:
+    titre = traduire_texte(data.get("titre", "Document Converti"), langue)
+    corps_html = ""
+    for bloc in data.get("blocs", []):
+        b_type = bloc.get("type")
+        if b_type == "heading":
+            txt = traduire_texte(bloc.get("contenu", ""), langue)
+            corps_html += f'<h2 style="color:#1a365d;font-size:18px;margin:20px 0 8px 0;border-bottom:1px solid #e2e8f0;padding-bottom:4px;">{txt}</h2>'
+        elif b_type == "paragraph":
+            txt = traduire_texte(bloc.get("contenu", ""), langue)
+            corps_html += f'<p style="color:#2d3748;font-size:15px;line-height:1.6;margin:0 0 12px 0;">{txt}</p>'
+        elif b_type == "table":
+            lignes = bloc.get("lignes", [])
+            if lignes:
+                corps_html += '<table width="100%" cellpadding="8" cellspacing="0" border="1" style="border-collapse:collapse;border-color:#cbd5e0;margin:16px 0;font-size:14px;">'
+                for idx, row in enumerate(lignes):
+                    bg = "#edf2f7" if idx == 0 else "#ffffff"
+                    fw = "bold" if idx == 0 else "normal"
+                    corps_html += f'<tr style="background-color:{bg};font-weight:{fw};">'
+                    for cell in row:
+                        val = traduire_texte(str(cell), langue)
+                        corps_html += f'<td style="border:1px solid #cbd5e0;padding:8px;color:#1a202c;">{val}</td>'
+                    corps_html += "</tr>"
+                corps_html += "</table>"
+
+    raw_html = f"""<!DOCTYPE html>
+<html lang="fr">
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"></head>
+<body style="margin:0;padding:0;background-color:#f4f6f9;font-family:Arial,Helvetica,sans-serif;">
+  <table width="100%" cellpadding="0" cellspacing="0" style="background-color:#f4f6f9;padding:20px 10px;">
+    <tr><td align="center">
+      <table width="600" cellpadding="0" cellspacing="0" style="max-width:600px;width:100%;background-color:#ffffff;border-radius:8px;overflow:hidden;border:1px solid #e2e8f0;">
+        <tr><td style="background-color:#1a365d;padding:24px;text-align:center;color:#ffffff;"><h1 style="margin:0;font-size:22px;">{titre}</h1></td></tr>
+        <tr><td style="padding:24px;">{corps_html}
+          <div style="margin-top:28px;padding-top:20px;border-top:1px solid #e2e8f0;text-align:center;">
+            <a href="{pdf_url}" style="display:inline-block;background-color:#2b6cb0;color:#ffffff;text-decoration:none;padding:12px 20px;border-radius:6px;font-weight:bold;font-size:14px;margin:4px;">Telecharger PDF Original</a>
+            <a href="{docx_url}" style="display:inline-block;background-color:#2f855a;color:#ffffff;text-decoration:none;padding:12px 20px;border-radius:6px;font-weight:bold;font-size:14px;margin:4px;">Telecharger Word (.docx)</a>
+          </div>
+        </td></tr>
+        <tr><td style="background-color:#edf2f7;padding:14px;text-align:center;font-size:12px;color:#718096;">Document genere automatiquement - Version Email Responsive</td></tr>
+      </table>
+    </td></tr>
+  </table>
+</body>
+</html>"""
+    return transform(raw_html)
 
 @app.get("/")
-def health_check():
-    return {"status": "online", "moteur": "PaddleOCR PP-Structure FR"}
+def health():
+    return {"status": "online", "engine": "gemini-2.5-flash", "ram_mode": "light-512mb"}
 
-@app.post("/api/convertir")
-async def convertir_document(file: UploadFile = File(...)):
-    if not CLOUDINARY_CLOUD_NAME or not CLOUDINARY_UPLOAD_PRESET:
-        raise HTTPException(status_code=500, detail="Variables Cloudinary manquantes sur Render.")
+@app.post("/convert")
+async def convert_document(file: UploadFile = File(...), target_lang: str = Form("none")):
+    uid = str(uuid.uuid4())[:8]
+    ext = os.path.splitext(file.filename or "doc.pdf")[1].lower() or ".pdf"
+    mime_type = file.content_type or ("application/pdf" if ext == ".pdf" else "image/jpeg")
 
-    horodatage = int(time.time())
-    dossier_temp = f"/tmp/ocr_{horodatage}"
-    os.makedirs(dossier_temp, exist_ok=True)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        input_path = os.path.join(tmpdir, f"source_{uid}{ext}")
+        docx_path = os.path.join(tmpdir, f"resultat_{uid}.docx")
+        content = await file.read()
+        with open(input_path, "wb") as f:
+            f.write(content)
 
-    try:
-        chemin_entree = os.path.join(dossier_temp, file.filename)
-        nom_sans_ext = os.path.splitext(file.filename)[0]
+        try:
+            response = client.models.generate_content(
+                model="gemini-2.5-flash",
+                contents=[types.Part.from_bytes(data=content, mime_type=mime_type), SYSTEM_PROMPT],
+                config=types.GenerateContentConfig(response_mime_type="application/json", temperature=0.1),
+            )
+            data = json.loads(response.text)
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"Erreur OCR Gemini : {str(e)}")
 
-        with open(chemin_entree, "wb") as buffer:
-            buffer.write(await file.read())
+        generer_docx(data, docx_path, target_lang)
 
-        liste_images = []
-        if chemin_entree.lower().endswith(".pdf"):
-            doc_pdf = fitz.open(chemin_entree)
-            for idx, page in enumerate(doc_pdf):
-                pix = page.get_pixmap(dpi=200)
-                img_path = os.path.join(dossier_temp, f"page_{idx + 1}.png")
-                pix.save(img_path)
-                liste_images.append(img_path)
-            doc_pdf.close()
-            chemin_pdf_final = chemin_entree
-        else:
-            liste_images.append(chemin_entree)
-            chemin_pdf_final = os.path.join(dossier_temp, f"{nom_sans_ext}.pdf")
-            img_doc = fitz.open(chemin_entree)
-            with open(chemin_pdf_final, "wb") as f:
-                f.write(img_doc.convert_to_pdf())
-            img_doc.close()
+        up_orig = cloudinary.uploader.upload(input_path, resource_type="auto", folder="ocr_hybrid/originals", public_id=f"orig_{uid}")
+        up_docx = cloudinary.uploader.upload(docx_path, resource_type="raw", folder="ocr_hybrid/word", public_id=f"doc_{uid}.docx")
 
-        doc_maitre = Document()
-        for idx, img_path in enumerate(liste_images):
-            img = cv2.imread(img_path)
-            h, w, _ = img.shape
-            resultat = moteur_ocr(img)
-            blocs = sorted_layout_boxes(resultat, w)
-            nom_part = f"part_{idx + 1}"
-            convert_info_docx(img, blocs, save_folder=dossier_temp, img_name=nom_part)
-            sous_doc = Document(os.path.join(dossier_temp, f"{nom_part}.docx"))
-            for el in sous_doc.element.body:
-                doc_maitre.element.body.append(el)
-
-        chemin_docx = os.path.join(dossier_temp, f"{nom_sans_ext}_editable.docx")
-        doc_maitre.save(chemin_docx)
-
-        with open(chemin_pdf_final, "rb") as f_pdf:
-            url_pdf = uploader_cloudinary(f_pdf.read(), f"{horodatage}_{nom_sans_ext}.pdf", "application/pdf")
-
-        compteur = [0]
-        def gerer_image(image):
-            compteur[0] += 1
-            with image.open() as img_stream:
-                url_img = uploader_cloudinary(img_stream.read(), f"{horodatage}_img_{compteur[0]}.png", "image/png")
-                return {"src": url_img, "style": "max-width:100%; height:auto; display:block; margin:12px auto;"}
-
-        with open(chemin_docx, "rb") as f_docx:
-            corps_html = mammoth.convert_to_html(f_docx, convert_image=mammoth.images.img_element(gerer_image)).value
-
-        gabarit_html = f"""<!DOCTYPE html>
-<html lang="fr">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
-<style>
-  body {{ font-family: Arial, sans-serif; margin: 0; padding: 16px; background-color: #f4f6f9; }}
-  .email-wrapper {{ max-width: 650px; margin: 0 auto; background: #ffffff; padding: 28px; border-radius: 6px; }}
-  table {{ width: 100% !important; border-collapse: collapse; margin: 18px 0; }}
-  th, td {{ border: 1px solid #cccccc; padding: 10px; text-align: left; font-size: 14px; }}
-  .download-section {{ text-align: center; margin-top: 30px; padding-top: 20px; border-top: 1px solid #eeeeee; }}
-  .download-btn {{ background-color: #0b5ed7; color: #ffffff !important; text-decoration: none; padding: 13px 26px; border-radius: 5px; font-weight: bold; display: inline-block; }}
-</style></head>
-<body>
-  <div class="email-wrapper">
-    {corps_html}
-    <div class="download-section">
-      <a href="{url_pdf}" class="download-btn" target="_blank">Telecharger le document PDF</a>
-    </div>
-  </div>
-</body></html>"""
-
-        html_final = transform(gabarit_html)
-        with open(chemin_docx, "rb") as f_b64:
-            docx_b64 = base64.b64encode(f_b64.read()).decode("utf-8")
+        pdf_url = up_orig.get("secure_url", "")
+        docx_url = up_docx.get("secure_url", "")
+        html_email = generer_html_email(data, pdf_url, docx_url, target_lang)
 
         return {
-            "statut": "succes",
-            "nom_fichier": nom_sans_ext,
-            "html_email": html_final,
-            "docx_base64": docx_b64,
-            "url_pdf": url_pdf
+            "status": "success",
+            "engine_used": "cloud-gemini",
+            "title": data.get("titre", "Document"),
+            "pdf_url": pdf_url,
+            "docx_url": docx_url,
+            "html_email": html_email,
         }
-    finally:
-        shutil.rmtree(dossier_temp, ignore_errors=True)
